@@ -1,0 +1,24 @@
+[package]
+name = "nostra-verifier"
+version = "0.1.0"
+edition = "2021"
+description = "An independent verifier of the Nostra rules, in Rust: it downloads every block and checks it with its own copy of the rules."
+license = "MIT"
+repository = "https://github.com/NostraPQ/nostra-verifier"
+publish = false
+
+[[bin]]
+name = "nostra-rs"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+scrypt = { version = "0.11", default-features = false }
+fips204 = { version = "0.4", default-features = false, features = ["ml-dsa-65"] }
+fips205 = { version = "0.4", default-features = false, features = ["slh_dsa_sha2_128s"] }
+num-bigint = "0.4"
+num-traits = "0.2"
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

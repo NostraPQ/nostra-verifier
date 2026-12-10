@@ -1,0 +1,111 @@
+# nostra-verifier
+
+An independent verifier of the Nostra rules, written in Rust.
+
+Nostra is a proof-of-work blockchain where every payment carries two post-quantum signatures, ML-DSA-65 (FIPS 204)
+and SLH-DSA-SHA2-128s (FIPS 205). Its main node is written in JavaScript. This program is a second implementation of
+the same rules, written again from the rules rather than translated from the JavaScript. It downloads every block
+from a node, checks every block and every payment by itself, and compares what it worked out with the node's public
+API. If the two ever disagree, one of them has a consensus bug.
+
+The signatures are checked with the `fips204` and `fips205` crates, which share no code with the signature library
+the JavaScript node uses. So a signature accepted by both has been checked by two separate implementations.
+
+**This is not a full node yet.** It never mines, never sends a payment or a block, and holds no keys. See the
+roadmap below.
+
+## Build
+
+Rust 1.85 or later.
+
+```bash
+cargo build --release
+```
+
+## Run
+
+Check the signature libraries against NIST's ACVP known answers (in `vectors/`):
+
+```bash
+./target/release/nostra-rs acvp
+```
+
+Download a whole chain from a public seed, check every block, and compare with the public API:
+
+```bash
+./target/release/nostra-rs sync --network rehearsal --peer seed1.nostra.sh:4250 --api https://explorer.nostra.sh/rehearsal/api
+```
+
+Add `--follow 60` to keep following new blocks for 60 minutes, checking and comparing each one. Blocks are saved in
+`data/<network>/blocks.dat`, in the JavaScript node's own file format, so a second run only fetches what is new.
+The comparison with the API uses `curl`.
+
+Check a `blocks.dat` written by a JavaScript node, then go on to the API's tip with headers and payments rebuilt
+from the API (that part can't check signatures, because the API doesn't give the signed bytes):
+
+```bash
+./target/release/nostra-rs file --network testnet path/to/blocks.dat --api https://explorer.nostra.sh/api --then-api
+```
+
+Prove that the checks refuse what they must, using the blocks saved by `sync`:
+
+```bash
+./target/release/nostra-rs selftest
+```
+
+Compare the Rust signature libraries with the JavaScript node's, on valid and deliberately broken signatures taken
+from real payments (needs Node.js and the folder that holds the JavaScript node's `ml-dsa.js` and `slh-dsa.js`):
+
+```bash
+./target/release/nostra-rs fuzz-make 120
+node fuzz/check.mjs out/fuzz-cases.jsonl path/to/post-quantum
+```
+
+## How it talks to a node
+
+It connects as a plain peer of the oldest protocol level: it says hello, asks for headers and blocks, and answers
+the headers and blocks it is asked for. It sets up no protected link and announces nothing about itself. Every block
+must pass all the checks below before the next one is applied; a refused block stops the run and is reported.
+
+## What it checks
+
+- **Block form:** the 117-byte header, version, size limit (4 MB on mainnet's rules, 1 MB on the testnet), payments filling the body exactly, the payments hash.
+- **Chain:** block id, parent and height; time not older than the middle of the last 11 blocks (and, on mainnet's rules, not more than 600 s behind the newest of them); not more than 600 s ahead of the clock; checkpoints.
+- **Proof of work:** scrypt (N=4096, r=8, p=1) at or below the target.
+- **Difficulty:** LWMA over the last 60 blocks (90 on the testnet), each wait capped at 20 block times (6 on the testnet), at most 10 times harder, plus the emergency easing after a long wait.
+- **Payments:** the four byte forms, no zero amounts, counters in order, expiry, enough balance for amount and fee, the key rules (the first payment stores the keys, key generations, no reused keys), and **both** signatures over label, network name and genesis id.
+- **Rewards:** the halving schedule with no tail, 25 % of each block's scheduled reward burned, the 500 million reserve and the 1 billion limit; fees paid whole to the miner; rewards spendable 20 blocks later.
+- **Genesis:** the genesis id is worked out from the rules and must match the network's, so a wrong rule shows at once.
+
+Against the API it compares, for every block: id, time, miner, payment count, size, difficulty, and reward with
+fees. For blocks with payments: previous id, payments hash, nonce, total work, and every payment field by field.
+At the tip: the status, the supply (mined, burned, waiting, circulating, reserve, total, limit) and every account
+(balance, spendable, counter, keys stored, key generation, payment count, amount sent, blocks mined). It also checks
+that all balances plus the rewards still waiting add up exactly to the rewards paid.
+
+## Results so far
+
+| | |
+|---|---|
+| Rehearsal network (mainnet's rules) | **1,404 blocks**, **7,646 payments**, **15,292 signatures** checked, including 25 minutes of live blocks during a full-block spam test. State compared at 19 different tips. |
+| Testnet | **6,102 blocks**: the first 1,500 in full from a saved `blocks.dat`, the rest as headers and ledger from the API. All 204 balances compared at the tip. |
+| Signatures | NIST ACVP: ML-DSA-65 30 of 30, SLH-DSA-SHA2-128s 14 of 14 plain-form cases. **1,918 differential cases** from 120 real payments: the Rust and JavaScript libraries agree on every one. |
+| Self-test | **25 of 25** checks refuse what they must. |
+| Differences with the JavaScript node | **0** |
+
+## Roadmap
+
+In this order:
+
+1. **Watcher:** accept connections from other nodes, talk to several peers, keep side branches and follow the one with the most work, with the reorganisation limit and checkpoints. Run beside a JavaScript node and raise an alarm if they ever disagree.
+2. **Peer protocol in full:** protected links (ML-KEM-768 and node keys) and finding other nodes.
+3. **Waiting payments and the web API**, with the same answers as the JavaScript node.
+4. **Wallet:** the same 24 words giving the same keys and address as the JavaScript wallet, and signing.
+5. **Mining**, last.
+
+Once it has run beside the JavaScript node long enough with no difference, it can become a full node of its own,
+and a miner would no longer need Node.js.
+
+## Licence
+
+MIT. See `LICENSE`.
