@@ -3,7 +3,7 @@
 // JavaScript node's web API. It never mines, never sends a payment, and keeps no keys.
 //
 //   nostra-rs acvp [vectors folder]
-//   nostra-rs sync --network rehearsal --peer seed1.nostra.sh:4250 [--api URL] [--follow MINUTES]
+//   nostra-rs sync --network mainnet --peer seed1.nostra.sh:4200 [--api URL] [--follow MINUTES]   (or testnet, rehearsal)
 //   nostra-rs file --network testnet <blocks.dat> [--api URL] [--then-api]
 //   nostra-rs selftest [blocks.dat]
 //   nostra-rs fuzz-make [payments] [blocks.dat]
@@ -46,7 +46,7 @@ fn main() {
         Some("file") => file(&args),
         Some("selftest") => selftest(args.get(1).map(PathBuf::from)),
         Some("fuzz-make") => fuzz_make(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60), args.get(2).map(PathBuf::from)),
-        _ => Err("usage: nostra-rs acvp [folder] | sync --network rehearsal --peer host:port [--api URL] [--follow MINUTES] | file --network testnet <blocks.dat> [--api URL] [--then-api] | selftest [blocks.dat] | fuzz-make [payments] [blocks.dat]".into()),
+        _ => Err("usage: nostra-rs acvp [folder] | sync --network mainnet|testnet|rehearsal --peer host:port [--api URL] [--follow MINUTES] | file --network testnet <blocks.dat> [--api URL] [--then-api] | selftest [blocks.dat] | fuzz-make [payments] [blocks.dat]".into()),
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");

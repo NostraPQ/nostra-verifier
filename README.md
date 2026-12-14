@@ -1,3 +1,5 @@
+<p align="center"><img src="banner.png" alt="nostra-verifier: a second implementation of the rules, in Rust" width="100%"></p>
+
 # nostra-verifier
 
 A second implementation of the Nostra rules, written in Rust by our own team.
@@ -33,8 +35,11 @@ Check the signature libraries against NIST's ACVP known answers (in `vectors/`):
 Download a whole chain from a public seed, check every block, and compare with the public API:
 
 ```bash
-./target/release/nostra-rs sync --network rehearsal --peer seed1.nostra.sh:4250 --api https://explorer.nostra.sh/rehearsal/api
+./target/release/nostra-rs sync --network mainnet --peer seed1.nostra.sh:4200 --api https://explorer.nostra.sh/api
 ```
+
+It first works out the mainnet's genesis id from the rules, `cb1732f5204bf3b933d01f6a96f822279ccd11bceceb9ca20cd7baae2af72967`,
+and stops if the node is on another chain.
 
 Add `--follow 60` to keep following new blocks for 60 minutes, checking and comparing each one. Blocks are saved in
 `data/<network>/blocks.dat`, in the JavaScript node's own file format, so a second run only fetches what is new.
@@ -44,21 +49,22 @@ Check a `blocks.dat` written by a JavaScript node, then go on to the API's tip w
 from the API (that part can't check signatures, because the API doesn't give the signed bytes):
 
 ```bash
-./target/release/nostra-rs file --network testnet path/to/blocks.dat --api https://explorer.nostra.sh/api --then-api
+./target/release/nostra-rs file --network testnet path/to/blocks.dat --api https://testnet.nostra.sh/api --then-api
 ```
 
-Prove that the checks refuse what they must, using the blocks saved by `sync`:
+Prove that the checks refuse what they must. This needs no network: `vectors/rehearsal-1316.dat` holds the first 1,316 blocks of
+the mainnet rehearsal, which had the mainnet's rules and test coins, with 144 real payments. It takes about 10 seconds:
 
 ```bash
-./target/release/nostra-rs selftest
+./target/release/nostra-rs selftest vectors/rehearsal-1316.dat
 ```
 
 Compare the Rust signature libraries with the JavaScript node's, on valid and deliberately broken signatures taken
-from real payments (needs Node.js and the folder that holds the JavaScript node's `ml-dsa.js` and `slh-dsa.js`):
+from 120 payments in the same file (needs Node.js and the folder `vendor/post-quantum` of nostra-chain):
 
 ```bash
-./target/release/nostra-rs fuzz-make 120
-node fuzz/check.mjs out/fuzz-cases.jsonl path/to/post-quantum
+./target/release/nostra-rs fuzz-make 120 vectors/rehearsal-1316.dat
+node fuzz/check.mjs out/fuzz-cases.jsonl path/to/nostra-chain/vendor/post-quantum
 ```
 
 ## How it talks to a node
@@ -85,7 +91,7 @@ that all balances plus the rewards still waiting add up exactly to the rewards p
 
 ## Results so far
 
-The rehearsal runs the mainnet's rules. The mainnet itself is added here once it has started.
+From before the mainnet started:
 
 | | |
 |---|---|

@@ -2,7 +2,7 @@
 name = "nostra-verifier"
 version = "0.1.0"
 edition = "2021"
-description = "An independent verifier of the Nostra rules, in Rust: it downloads every block and checks it with its own copy of the rules."
+description = "A second implementation of the Nostra rules, in Rust, by our own team: it downloads every block and checks it with its own copy of the rules."
 license = "MIT"
 repository = "https://github.com/NostraPQ/nostra-verifier"
 publish = false

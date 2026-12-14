@@ -76,6 +76,7 @@ fn genesis_of(n: &Network) -> Hash {
 
 const TESTNET_START: i64 = 1_796_256_000; // 3 December 2026, 00:00 UTC
 const REHEARSAL_START: i64 = 1_796_774_400; // 9 December 2026, 00:00 UTC
+const MAINNET_START: i64 = 1_797_259_085; // 14 December 2026, 14:38:05 UTC
 
 pub fn network(key: &str) -> Option<Network> {
     let mainnet_reward = Reward { first: 500_000_000 * COIN / (2 * 2_102_400), halving: 2_102_400, tail: 0, burn: 25 };
@@ -124,6 +125,23 @@ pub fn network(key: &str) -> Option<Network> {
             checkpoints: vec![],
             genesis: [0; 32],
             expected_genesis: "af15e895acec8e28cd2e50bbeb7d5a036d668eba87723c2b601eb82780aea7cf",
+        },
+        "mainnet" => Network {
+            key: "mainnet",
+            name: "nostra-mainnet-1",
+            block_seconds: 60,
+            easiest: easiest(2048),
+            start_time: MAINNET_START,
+            reward: mainnet_reward,
+            max_block_size: 4_000_000,
+            difficulty_blocks: 60,
+            longest_wait: 20,
+            reserve: 500_000_000 * COIN,
+            ease_from_newest: true,
+            max_behind: Some(MAX_AHEAD),
+            checkpoints: vec![],
+            genesis: [0; 32],
+            expected_genesis: "cb1732f5204bf3b933d01f6a96f822279ccd11bceceb9ca20cd7baae2af72967",
         },
         _ => return None,
     };
