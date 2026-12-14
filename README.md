@@ -1,6 +1,6 @@
 # nostra-verifier
 
-An independent verifier of the Nostra rules, written in Rust.
+A second implementation of the Nostra rules, written in Rust by our own team.
 
 Nostra is a proof-of-work blockchain where every payment carries two post-quantum signatures, ML-DSA-65 (FIPS 204)
 and SLH-DSA-SHA2-128s (FIPS 205). Its main node is written in JavaScript. This program is a second implementation of
@@ -85,9 +85,11 @@ that all balances plus the rewards still waiting add up exactly to the rewards p
 
 ## Results so far
 
+The rehearsal runs the mainnet's rules. The mainnet itself is added here once it has started.
+
 | | |
 |---|---|
-| Rehearsal network (mainnet's rules) | **1,404 blocks**, **7,646 payments**, **15,292 signatures** checked, including 25 minutes of live blocks during a full-block spam test. State compared at 19 different tips. |
+| Rehearsal network (mainnet's rules) | **1,404 blocks** with **7,470 payments**, and **15,292 signatures** checked (those payments, plus 176 in 2 blocks the network later replaced), including 25 minutes of live blocks during a full-block spam test. State compared at 19 different tips. |
 | Testnet | **6,102 blocks**: the first 1,500 in full from a saved `blocks.dat`, the rest as headers and ledger from the API. All 204 balances compared at the tip. |
 | Signatures | NIST ACVP: ML-DSA-65 30 of 30, SLH-DSA-SHA2-128s 14 of 14 plain-form cases. **1,918 differential cases** from 120 real payments: the Rust and JavaScript libraries agree on every one. |
 | Self-test | **25 of 25** checks refuse what they must. |
