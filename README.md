@@ -78,6 +78,8 @@ must pass all the checks below before the next one is applied; a refused block s
 - **Block form:** the 117-byte header, version, size limit (4 MB on mainnet's rules, 1 MB on the testnet), payments filling the body exactly, the payments hash.
 - **Chain:** block id, parent and height; time not older than the middle of the last 11 blocks (and, on mainnet's rules, not more than 600 s behind the newest of them); not more than 600 s ahead of the clock; checkpoints.
 - **Proof of work:** scrypt (N=4096, r=8, p=1) at or below the target.
+
+> **Covers the rules before node 1.1.0.** From mainnet block 17,180 the chain mines with RandomX, and node 1.1.0 and 1.2.0 add bridge items and the bridge rule. This verifier doesn't check those yet; it will be updated.
 - **Difficulty:** LWMA over the last 60 blocks (90 on the testnet), each wait capped at 20 block times (6 on the testnet), at most 10 times harder, plus the emergency easing after a long wait.
 - **Payments:** the four byte forms, no zero amounts, counters in order, expiry, enough balance for amount and fee, the key rules (the first payment stores the keys, key generations, no reused keys), and **both** signatures over label, network name and genesis id.
 - **Rewards:** the halving schedule with no tail, 25 % of each block's scheduled reward burned, the 500 million reserve and the 1 billion limit; fees paid whole to the miner; rewards spendable 20 blocks later.
