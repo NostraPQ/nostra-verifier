@@ -42,11 +42,19 @@ the first block with a bridge item, and in any case at block 17,180, the first R
 ```
 
 It first works out the mainnet's genesis id from the rules, `cb1732f5204bf3b933d01f6a96f822279ccd11bceceb9ca20cd7baae2af72967`,
-and stops if the node is on another chain.
+and stops if the node is on another chain. If the node offers another branch, our own blocks are replaced only once that
+branch is checked and has more work.
 
 Add `--follow 60` to keep following new blocks for 60 minutes, checking and comparing each one. Blocks are saved in
 `data/<network>/blocks.dat`, in the JavaScript node's own file format, so a second run only fetches what is new.
 The comparison with the API uses `curl`.
+
+If `blocks.dat` has a damaged record, or a block that doesn't follow, everything from there on is moved to a
+`damaged-….dat` file beside it, and the program says so. `--data FOLDER` saves somewhere else; don't point it at a
+JavaScript node's own folder: the `file` command below only reads.
+
+**Exit code:** 0 only when everything it was asked to check was checked and is the same. A difference, a part it couldn't
+check or compare, or any error ends with 1. "Differences" counts what couldn't be compared too.
 
 Check a `blocks.dat` written by a JavaScript node, then go on to the API's tip with headers and payments rebuilt
 from the API (that part can't check signatures, because the API doesn't give the signed bytes):
@@ -54,6 +62,10 @@ from the API (that part can't check signatures, because the API doesn't give the
 ```bash
 ./target/release/nostra-rs file --network testnet path/to/blocks.dat --api https://testnet.nostra.sh/api --then-api
 ```
+
+Without `--api` it follows the longest branch in the file. A file with a damaged part or a missing block ends with
+exit code 1 and says how much was not checked. The API's older blocks are kept in `data/<network>-api/` once they pass
+the checks, so a second run asks for less.
 
 The testnet mines with RandomX from block 16,100, so on the testnet it checks blocks up to 16,099.
 
