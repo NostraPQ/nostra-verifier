@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use num_bigint::BigUint;
 use num_traits::Zero;
 
-use crate::block::{decode_block, pow_hash, Block, Keys, Kind, Payment, HEADER_SIZE};
+use crate::block::{decode_block, pow_hash, Block, Header, Keys, Kind, Payment, HEADER_SIZE};
 use crate::bytes::Hash;
 use crate::difficulty::{earliest_time, next_target, work_of};
 use crate::rules::{Network, MAX_AHEAD, REWARD_WAIT};
@@ -302,6 +302,17 @@ impl Chain {
 
     pub fn height_of(&self, id: &Hash) -> Option<u64> {
         self.best.iter().rposition(|e| &e.id == id).map(|h| h as u64)
+    }
+
+    // All the work of a branch that leaves our chain after block `fork`, from its headers alone: each one is checked
+    // with every header rule (proof of work too). Our chain isn't touched.
+    pub fn branch_work(&self, fork: u64, headers: &[Header], now: i64) -> Result<BigUint, String> {
+        let mut branch = Chain::new(self.network.clone());
+        branch.best = self.best[..=fork as usize].iter().map(|e| Entry { records: vec![], before: vec![], ..e.clone() }).collect();
+        for header in headers {
+            branch.add_from_api(&header.bytes, &[], now).map_err(|e| format!("header {}: {e}", header.height))?;
+        }
+        Ok(branch.tip().work.clone())
     }
 
     // For a chain whose raw blocks we can't download (the testnet, from its web API): the header is rebuilt from the

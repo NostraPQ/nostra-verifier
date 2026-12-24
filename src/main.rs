@@ -16,8 +16,10 @@ mod peer;
 mod rules;
 mod sig;
 mod store;
+#[cfg(test)]
+mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,39 @@ fn option(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
 
+// Refuses what this command doesn't know: a mistyped --api would otherwise give a report without the comparison.
+// `with_value`: options followed by a value. `alone`: options without one. Returns the other words.
+fn words(args: &[String], with_value: &[&str], alone: &[&str], most: usize) -> Result<Vec<String>, String> {
+    let mut words = vec![];
+    let mut seen = vec![];
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if arg.starts_with("--") {
+            if seen.contains(&arg) {
+                return Err(format!("{arg} is given twice"));
+            }
+            seen.push(arg);
+        }
+        if with_value.contains(&arg.as_str()) {
+            if rest.next().is_none_or(|value| value.is_empty() || value.starts_with("--")) {
+                return Err(format!("{arg} needs a value"));
+            }
+        } else if arg.starts_with('-') && !alone.contains(&arg.as_str()) {
+            return Err(format!("unknown option {arg}"));
+        } else if !arg.starts_with('-') {
+            words.push(arg.clone());
+        }
+    }
+    if words.len() > most {
+        return Err(format!("one word too many: {}", words[most]));
+    }
+    Ok(words)
+}
+
+fn api_from(args: &[String]) -> Option<String> {
+    option(args, "--api").map(|api| api.trim_end_matches('/').to_string())
+}
+
 // data/ and out/ are made in the folder it runs from.
 fn here() -> PathBuf {
     PathBuf::from(".")
@@ -41,11 +76,14 @@ fn here() -> PathBuf {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
-        Some("acvp") => acvp(args.get(1).map(PathBuf::from).unwrap_or_else(|| here().join("vectors"))),
+        Some("acvp") => words(&args, &[], &[], 1).and_then(|w| acvp(w.first().map(PathBuf::from).unwrap_or_else(|| here().join("vectors")))),
         Some("sync") => sync(&args),
         Some("file") => file(&args),
-        Some("selftest") => selftest(args.get(1).map(PathBuf::from)),
-        Some("fuzz-make") => fuzz_make(args.get(1).and_then(|n| n.parse().ok()).unwrap_or(60), args.get(2).map(PathBuf::from)),
+        Some("selftest") => words(&args, &[], &[], 1).and_then(|w| selftest(w.first().map(PathBuf::from))),
+        Some("fuzz-make") => words(&args, &[], &[], 2).and_then(|w| {
+            let count = w.first().map_or(Ok(60), |n| n.parse().ok().filter(|n| *n > 0).ok_or(format!("{n} is not a number of payments")))?;
+            fuzz_make(count, w.get(1).map(PathBuf::from))
+        }),
         _ => Err("usage: nostra-rs acvp [folder] | sync --network mainnet|testnet|rehearsal --peer host:port [--api URL] [--follow MINUTES] | file --network testnet <blocks.dat> [--api URL] [--then-api] | selftest [blocks.dat] | fuzz-make [payments] [blocks.dat]".into()),
     };
     if let Err(e) = result {
@@ -74,10 +112,12 @@ fn acvp(folder: PathBuf) -> Result<(), String> {
         let cases = data["cases"].as_array().ok_or("no cases")?;
         let (mut right, mut skipped) = (0, 0);
         for c in cases {
-            let field = |k: &str| unhex(c[k].as_str().unwrap_or("")).unwrap_or_default();
-            let (pk, message, signature, context) = (field("pk"), field("message"), field("signature"), field("context"));
-            let internal = c["internal"].as_bool().unwrap_or(false);
-            let expected = c["passed"].as_bool().unwrap_or(false);
+            // A case that can't be read must not count as "refused, as NIST says".
+            let bad = |k: &str| format!("{file} case {}: no {k}", c["tcId"]);
+            let field = |k: &str| c[k].as_str().and_then(unhex).ok_or(bad(k));
+            let (pk, message, signature, context) = (field("pk")?, field("message")?, field("signature")?, field("context")?);
+            let internal = c["internal"].as_bool().ok_or(bad("internal"))?;
+            let expected = c["passed"].as_bool().ok_or(bad("passed"))?;
             let answer = match (lattice, internal) {
                 (true, false) => sig::lattice_verify(&pk, &message, &signature, &context),
                 (true, true) => sig::lattice_verify_internal(&pk, &message, &signature),
@@ -101,6 +141,9 @@ fn acvp(folder: PathBuf) -> Result<(), String> {
                 println!("  {file} case {}: got {answer}, NIST says {expected}", c["tcId"]);
             }
         }
+        if cases.len() == skipped {
+            return Err(format!("{file}: no case was checked"));
+        }
         println!("{file}: {right} of {} cases give NIST's answer{}", cases.len() - skipped, if skipped > 0 { format!(" ({skipped} internal-only cases skipped)") } else { String::new() });
     }
     if failed > 0 {
@@ -122,11 +165,12 @@ fn progress(chain: &Chain, started: Instant) {
 }
 
 fn sync(args: &[String]) -> Result<(), String> {
+    words(args, &["--network", "--peer", "--data", "--api", "--follow"], &[], 0)?;
     let network = network_from(args)?;
     let peer_address = option(args, "--peer").ok_or("--peer host:port is needed")?;
     let folder = option(args, "--data").map(PathBuf::from).unwrap_or_else(|| here().join("data").join(network.key));
-    let api = option(args, "--api");
-    let follow: u64 = option(args, "--follow").and_then(|m| m.parse().ok()).unwrap_or(0);
+    let api = api_from(args);
+    let follow: u64 = option(args, "--follow").map_or(Ok(0), |m| m.parse().ok().filter(|m| *m <= 525_600).ok_or(format!("--follow {m}: give whole minutes, at most a year")))?;
     let mut chain = Chain::new(network);
     let (mut store, saved) = Store::open(&folder)?;
     let started = Instant::now();
@@ -144,7 +188,10 @@ fn sync(args: &[String]) -> Result<(), String> {
         }
         progress(&chain, started);
     }
-    store.keep(kept)?;
+    if kept < saved.len() {
+        store.set_aside(kept)?;
+    }
+    drop(saved);
     println!("Connecting to {peer_address} as a plain peer (no mining, nothing sent but requests) ...");
     let mut peer = peer::Peer::connect(&peer_address, &chain)?;
     let added = peer.sync(&mut chain, &mut store, |c| progress(c, started))?;
@@ -158,42 +205,102 @@ fn sync(args: &[String]) -> Result<(), String> {
         started.elapsed().as_secs_f64()
     );
     let mut report = api::Report::new();
+    let mut lost = None; // why the connection to the other node, or following it, ended early
     if let Some(api) = &api {
-        // The state compare needs both at the same tip: catch up again, then ask, up to a few times.
-        let mut matched = false;
-        for _ in 0..6 {
-            peer.sync(&mut chain, &mut store, |c| progress(c, started))?;
-            if api::compare_state(&chain, api, &mut report)? {
-                matched = true;
-                break;
-            }
-            println!("  the API's tip moved while comparing; waiting for the next block and trying again");
-            peer.wait_for_more(Duration::from_secs(90), &chain, &mut store)?;
-        }
-        if !matched {
-            report.differences.push("could not compare the state: the API's tip kept moving or differs from the peer's".into());
-        }
-        let upto = chain.tip().height;
-        api::compare_blocks(&chain, api, 1, upto, &mut report)?;
+        peer.uncompared = Some(1); // everything, the saved blocks too
+        compare_all(&mut peer, &mut chain, &mut store, api, 6, &mut lost, &mut report);
     }
     // Keep following the chain for a while: every new block is checked, and the state compared again.
     let until = Instant::now() + Duration::from_secs(follow * 60);
-    while Instant::now() < until {
-        if peer.wait_for_more(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(120)), &chain, &mut store)? {
-            let before = chain.tip().height;
-            peer.sync(&mut chain, &mut store, |_| {})?;
-            println!("  followed to block {} (+{})", chain.tip().height, chain.tip().height - before);
-            if let Some(api) = &api {
-                std::thread::sleep(Duration::from_secs(2));
-                api::compare_blocks(&chain, api, before + 1, chain.tip().height, &mut report)?;
-                if !api::compare_state(&chain, api, &mut report)? {
-                    println!("  (state not compared this time: the API's tip moved)");
+    while lost.is_none() && Instant::now() < until {
+        match peer.wait_for_more(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(120)), &chain, &mut store) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                lost = Some(e);
+                break;
+            }
+        }
+        let added = match peer.sync(&mut chain, &mut store, |_| {}) {
+            Ok(added) => added,
+            Err(e) => {
+                lost = Some(e);
+                break;
+            }
+        };
+        if added == 0 {
+            std::thread::sleep(Duration::from_secs(1)); // it announced more than it has: don't ask again at once
+            continue;
+        }
+        println!("  followed to block {} (+{added})", chain.tip().height);
+        if let Some(api) = &api {
+            std::thread::sleep(Duration::from_secs(2));
+            // Only when the API is at our tip. Until then the blocks stay on the list, and are compared later.
+            let from = peer.uncompared.unwrap_or(chain.tip().height);
+            let mut now = api::Report::new();
+            let result = peer.alive_during(&chain, || -> Result<bool, String> {
+                if !api::compare_state(&chain, api, &mut now)? {
+                    return Ok(false);
                 }
+                api::compare_blocks(&chain, api, from, chain.tip().height, &mut now)?;
+                Ok(true)
+            });
+            match result {
+                Ok(true) => {
+                    peer.uncompared = None;
+                    report.checked.extend(now.checked);
+                    report.missing.extend(now.missing);
+                    report.differences.extend(now.differences);
+                }
+                Ok(false) => println!("  (state not compared this time: the API's tip moved)"),
+                Err(e) => println!("  (not compared this time: {e})"),
             }
         }
     }
+    if let (Some(api), Some(_)) = (&api, peer.uncompared) {
+        compare_all(&mut peer, &mut chain, &mut store, api, 3, &mut lost, &mut report);
+    }
+    if let Some(e) = lost {
+        report.differences.push(format!("the run ended early, at block {}: {e}", chain.tip().height));
+    }
     println!("Payments the peer passed on while we were connected (not kept): {}", peer.payments_seen);
     finish(&chain, &report)
+}
+
+// Compares the state at the tip, and every block that wasn't compared yet, with the API. What can't be compared is
+// written down as a difference: it must not look like "all the same".
+fn compare_all(peer: &mut peer::Peer, chain: &mut Chain, store: &mut Store, api: &str, tries: usize, lost: &mut Option<String>, report: &mut api::Report) {
+    let started = Instant::now();
+    // The state compare needs both at the same tip: catch up again, then ask, up to a few times.
+    let mut why = Some("the API's tip kept moving or differs from the peer's".to_string());
+    for _ in 0..tries {
+        if lost.is_none() {
+            *lost = peer.sync(chain, store, |c| progress(c, started)).err();
+        }
+        match peer.alive_during(chain, || api::compare_state(chain, api, report)) {
+            Ok(true) => {
+                why = None;
+                break;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                why = Some(e);
+                break;
+            }
+        }
+        if lost.is_some() {
+            break;
+        }
+        println!("  the API's tip moved while comparing; waiting for the next block and trying again");
+        *lost = peer.wait_for_more(Duration::from_secs(90), chain, store).err();
+    }
+    if let Some(why) = why {
+        report.differences.push(format!("could not compare the state: {why}"));
+    }
+    let (from, upto) = (peer.uncompared.take().unwrap_or(1), chain.tip().height);
+    if let Err(e) = peer.alive_during(chain, || api::compare_blocks(chain, api, from, upto, report)) {
+        report.differences.push(format!("could not compare blocks {from}-{upto}: {e}"));
+    }
 }
 
 fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
@@ -207,9 +314,15 @@ fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
     for line in &report.checked {
         println!("  compared: {line}");
     }
+    for line in &report.missing {
+        println!("  not compared: {line}");
+    }
     println!("  differences: {}", report.differences.len());
     for d in report.differences.iter().take(50) {
         println!("    {d}");
+    }
+    if report.differences.len() > 50 {
+        println!("    ... and {} more, all in the file below", report.differences.len() - 50);
     }
     let out = here().join("out");
     std::fs::create_dir_all(&out).ok();
@@ -228,28 +341,72 @@ fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
     for line in &report.checked {
         text.push_str(&format!("compared: {line}\n"));
     }
+    for line in &report.missing {
+        text.push_str(&format!("not compared: {line}\n"));
+    }
     text.push_str(&format!("differences: {}\n", report.differences.len()));
     for d in &report.differences {
         text.push_str(&format!("  {d}\n"));
     }
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     println!("  written to {}", path.display());
-    Ok(())
+    if tip.height == 0 {
+        return Err("no block was checked".into());
+    }
+    match report.differences.len() {
+        0 => Ok(()),
+        1 => Err("1 difference, see above".into()),
+        n => Err(format!("{n} differences, see above")),
+    }
 }
 
 // Checks a blocks.dat the JavaScript node wrote, following the chain the API calls best (a JS file can also hold
 // blocks of a branch that lost). Compares every block it checks with the API.
 fn file(args: &[String]) -> Result<(), String> {
+    let words = words(args, &["--network", "--api"], &["--then-api"], 1)?;
     let network = network_from(args)?;
-    let path = args.iter().skip(1).find(|a| !a.starts_with("--") && !args.iter().any(|b| b.starts_with("--") && option(args, b).as_ref() == Some(*a))).ok_or("give the blocks.dat to check")?;
-    let api = option(args, "--api");
+    let path = words.first().ok_or("give the blocks.dat to check")?;
+    let api = api_from(args);
+    let then_api = args.iter().any(|a| a == "--then-api");
+    if then_api && api.is_none() {
+        return Err("--then-api needs --api URL".into());
+    }
+    let mut report = api::Report::new();
     let records = store::read_records(&PathBuf::from(path))?;
-    println!("{} blocks in {path}", records.len());
-    let mut by_parent: HashMap<Hash, Vec<&Vec<u8>>> = HashMap::new();
+    println!("{} blocks in {path}", records.blocks.len());
+    if let Some(damage) = records.damage() {
+        println!("  {damage}");
+        report.differences.push(format!("the file is not whole: {damage}, and not checked"));
+    }
+    let records = records.blocks;
+    let mut by_parent: HashMap<Hash, Vec<(Hash, &Vec<u8>)>> = HashMap::new();
+    let mut ids = HashSet::new();
     for r in &records {
         if r.len() >= block::HEADER_SIZE {
-            by_parent.entry(r[5..37].try_into().unwrap()).or_default().push(r);
+            let id = block::block_id(&r[..block::HEADER_SIZE]);
+            if ids.insert(id) {
+                by_parent.entry(r[5..37].try_into().unwrap()).or_default().push((id, r));
+            }
         }
+    }
+    // Every block that hangs together with the start of the chain, parents first, and how many blocks follow each one
+    // on its longest branch.
+    let mut connected = vec![network.genesis];
+    let mut at = 0;
+    while at < connected.len() {
+        if let Some(children) = by_parent.get(&connected[at]) {
+            connected.extend(children.iter().map(|(id, _)| *id));
+        }
+        at += 1;
+    }
+    let mut depth: HashMap<Hash, usize> = HashMap::new();
+    for id in connected.iter().rev() {
+        let below = by_parent.get(id).and_then(|children| children.iter().map(|(id, _)| depth[id] + 1).max()).unwrap_or(0);
+        depth.insert(*id, below);
+    }
+    let loose = records.len() - (connected.len() - 1) - (records.len() - ids.len()); // not counting copies of a block
+    if loose > 0 {
+        report.differences.push(format!("{loose} block(s) in the file don't connect to its first blocks, so they were not checked: a block before them is missing"));
     }
     // The ids the API has on its best chain, so we follow the same branch.
     let mut best_ids: HashMap<u64, String> = HashMap::new();
@@ -258,25 +415,31 @@ fn file(args: &[String]) -> Result<(), String> {
         let mut before = top;
         while before > 1 {
             let page = api::get(&format!("{api}/blocks?before={before}&limit=100"))?;
-            for row in page.as_array().cloned().unwrap_or_default() {
-                best_ids.insert(row["height"].as_u64().unwrap_or(0), row["id"].as_str().unwrap_or("").to_string());
+            for row in page.as_array().ok_or("blocks list is not a list")? {
+                best_ids.insert(row["height"].as_u64().ok_or("block without height")?, row["id"].as_str().ok_or("block without id")?.to_string());
             }
             before = before.saturating_sub(100);
         }
     }
     let mut chain = Chain::new(network);
     let started = Instant::now();
-    let mut skipped_branches = 0;
     loop {
         let tip_id = chain.tip().id;
         let Some(children) = by_parent.get(&tip_id) else { break };
         let next_height = chain.tip().height + 1;
         let pick = match best_ids.get(&next_height) {
-            Some(id) => children.iter().find(|c| hex(&block::block_id(&c[..block::HEADER_SIZE])) == *id),
-            None => children.first(),
+            Some(id) => children.iter().find(|(c, _)| hex(c) == *id),
+            // the API says nothing about this height: the longest branch, the first of them if several are
+            None => children.iter().rev().max_by_key(|(c, _)| depth[c]),
         };
-        skipped_branches += children.len() - pick.is_some() as usize;
-        let Some(bytes) = pick else { break };
+        let Some((_, bytes)) = pick else {
+            let after = depth[&tip_id];
+            report.differences.push(format!(
+                "block {next_height}: the file has another block here than the JS node, so {after} block(s) of the file from here on were not checked{}",
+                if after == 1 { " (normal when its last block lost to another one)" } else { "" }
+            ));
+            break;
+        };
         chain.add(bytes, now()).map_err(|e| format!("block {next_height} refused: {e}"))?;
         progress(&chain, started);
     }
@@ -284,18 +447,22 @@ fn file(args: &[String]) -> Result<(), String> {
         "Checked {} blocks from the file in {:.0}s ({} block(s) of other branches left aside)",
         chain.tip().height,
         started.elapsed().as_secs_f64(),
-        skipped_branches
+        connected.len() - 1 - chain.tip().height as usize
     );
     let from_file = chain.tip().height;
-    let mut report = api::Report::new();
     if let Some(api) = &api {
-        if args.iter().any(|a| a == "--then-api") {
-            continue_from_api(&mut chain, api, &mut report)?;
+        if then_api {
+            continue_from_api(&mut chain, api).inspect_err(|_| forget_answers(&chain))?;
         }
         let upto = chain.tip().height;
         api::compare_blocks(&chain, api, 1, upto, &mut report)?;
-        if chain.tip().height > from_file {
-            report.checked.push(format!("blocks 1-{from_file} in full from the file (signatures too); blocks {}-{upto} from the API: headers, proof of work, difficulty, counters, balances, fees and rewards, but not signatures", from_file + 1));
+        if chain.tip().height > from_file && !report.differences.is_empty() {
+            forget_answers(&chain);
+        }
+        if then_api {
+            if chain.tip().height > from_file {
+                report.checked.push(format!("blocks 1-{from_file} in full from the file (signatures too); blocks {}-{upto} from the API: headers, proof of work, difficulty, counters, balances, fees and rewards, but not signatures", from_file + 1));
+            }
             let mut matched = false;
             for _ in 0..8 {
                 // Catch up with the API's tip, then compare the state at it.
@@ -318,8 +485,26 @@ fn file(args: &[String]) -> Result<(), String> {
     finish(&chain, &report)
 }
 
+fn answers(chain: &Chain) -> PathBuf {
+    here().join("data").join(format!("{}-api", chain.network.key))
+}
+
+// After an error or a difference: the saved answers may be the reason, so the next run asks for all of them again.
+fn forget_answers(chain: &Chain) {
+    let mut gone = 0;
+    for file in std::fs::read_dir(answers(chain)).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        if name.strip_suffix(".json").is_some_and(|height| height.parse::<u64>().is_ok()) {
+            gone += std::fs::remove_file(file.path()).is_ok() as usize;
+        }
+    }
+    if gone > 0 {
+        println!("  {gone} saved API answer(s) deleted: the next run asks again");
+    }
+}
+
 // Goes on from our tip with blocks rebuilt from the API, up to its tip.
-fn continue_from_api(chain: &mut Chain, api: &str, report: &mut api::Report) -> Result<(), String> {
+fn continue_from_api(chain: &mut Chain, api: &str) -> Result<(), String> {
     let status = api::get(&format!("{api}/status"))?;
     let top = status["height"].as_u64().ok_or("no height")?;
     let started = Instant::now();
@@ -329,37 +514,69 @@ fn continue_from_api(chain: &mut Chain, api: &str, report: &mut api::Report) -> 
     while h <= top {
         let last = (h + 199).min(top);
         // Blocks more than 30 below the API's tip don't change any more: they are kept in data/<network>-api/.
-        let cache = here().join("data").join(format!("{}-api", chain.network.key));
+        // Only an answer that passed every check here is kept, and it is checked again each time it is used.
+        let cache = answers(chain);
         std::fs::create_dir_all(&cache).ok();
         let cached = |x: u64| std::fs::read(cache.join(format!("{x}.json"))).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         let missing: Vec<u64> = (h..=last).filter(|x| cached(*x).is_none()).collect();
         let urls: Vec<String> = missing.iter().map(|x| format!("{api}/blocks/{x}")).collect();
         let mut fetched: HashMap<u64, serde_json::Value> = HashMap::new();
-        for (x, answer) in missing.iter().zip(api::get_many(&urls, 4)) {
-            let value = answer?;
-            if *x + 30 <= top {
-                std::fs::write(cache.join(format!("{x}.json")), value.to_string()).ok();
-            }
-            fetched.insert(*x, value);
+        for (x, answer) in missing.iter().zip(api::get_many(&urls, 4)?) {
+            fetched.insert(*x, answer);
         }
         for x in h..=last {
-            let view = fetched.remove(&x).or_else(|| cached(x)).ok_or(format!("block {x} missing"))?;
-            let (header, views) = api::block_from_view(&view)?;
-            chain.add_from_api(&header, &views, now()).map_err(|e| format!("block {x} refused: {e}"))?;
+            let mut take = |view: &serde_json::Value| -> Result<(), String> {
+                let (header, views) = api::block_from_view(view)?;
+                chain.add_from_api(&header, &views, now()).map_err(|e| format!("block {x} refused: {e}"))?;
+                Ok(())
+            };
+            let saved = if fetched.contains_key(&x) { None } else { cached(x) };
+            if !saved.is_some_and(|view| take(&view).is_ok()) {
+                // not saved, or what was saved is wrong: the API's own answer decides
+                let view = fetched.remove(&x).map_or_else(|| api::get(&format!("{api}/blocks/{x}")), Ok)?;
+                take(&view)?;
+                if x + 30 <= top {
+                    std::fs::write(cache.join(format!("{x}.json")), view.to_string()).ok();
+                }
+            }
             progress(chain, started);
         }
         h = last + 1;
     }
-    let _ = report;
     println!("Reached block {} in {:.0}s", chain.tip().height, started.elapsed().as_secs_f64());
     Ok(())
+}
+
+// The blocks for the self-test and for fuzz-make. A damaged file isn't used in part.
+fn whole_file(path: Option<PathBuf>) -> Result<Vec<Vec<u8>>, String> {
+    let path = path.unwrap_or_else(|| here().join("data/rehearsal/blocks.dat"));
+    let records = store::read_records(&path)?;
+    match records.damage() {
+        Some(damage) => Err(format!("{}: {damage}", path.display())),
+        None => Ok(records.blocks),
+    }
+}
+
+// The keys that must have signed each payment of a block on top of `chain`: a payment can use keys that an earlier
+// one in the same block stored or changed.
+fn signers(chain: &Chain, payments: &[block::Payment]) -> Result<Vec<block::Keys>, String> {
+    let mut stored: HashMap<Hash, block::Keys> = HashMap::new();
+    let mut signers = vec![];
+    for (index, p) in payments.iter().enumerate() {
+        let on_chain = || chain.accounts.get(&p.from).and_then(|a| a.keys.last()).cloned();
+        let keys = p.carried.clone().or_else(|| stored.get(&p.from).cloned()).or_else(on_chain);
+        let keys = keys.ok_or(format!("payment {index} in block {}: the account's keys aren't on the chain", chain.tip().height + 1))?;
+        stored.insert(p.from, p.new_keys.clone().unwrap_or_else(|| keys.clone()));
+        signers.push(keys);
+    }
+    Ok(signers)
 }
 
 // Proof that the checks refuse what they must: tampered blocks, tampered signatures, payments out of order or
 // expired. Uses the rehearsal blocks saved by `sync`. Nothing is sent anywhere.
 fn selftest(path: Option<PathBuf>) -> Result<(), String> {
     let network = rules::network("rehearsal").unwrap();
-    let blocks = store::read_records(&path.unwrap_or_else(|| here().join("data/rehearsal/blocks.dat")))?;
+    let blocks = whole_file(path)?;
     let mut chain = Chain::new(network.clone());
     let (mut passed, mut failed) = (0, 0);
     let mut expect = |what: &str, ok: bool| {
@@ -389,19 +606,19 @@ fn selftest(path: Option<PathBuf>) -> Result<(), String> {
             let mut tall = bytes.clone();
             tall[1..5].copy_from_slice(&((h + 1) as u32).to_be_bytes());
             expect("a block with the wrong height is refused", chain.clone().add(&tall, now()).is_err());
-            for (i, p) in decoded.payments.iter().enumerate().take(3) {
-                let keys = match &p.carried { Some(k) => k.clone(), None => chain.accounts[&p.from].keys.last().unwrap().clone() };
-                expect(&format!("payment {i} verifies"), sig::check_payment(p, &keys));
+            let signers = signers(&chain, &decoded.payments)?;
+            for (i, (p, keys)) in decoded.payments.iter().zip(&signers).enumerate().take(3) {
+                expect(&format!("payment {i} verifies"), sig::check_payment(p, keys));
                 let mut q = p.clone();
                 q.lattice_sig[100] ^= 1;
-                expect(&format!("payment {i}: a changed ML-DSA signature is refused"), !sig::check_payment(&q, &keys));
+                expect(&format!("payment {i}: a changed ML-DSA signature is refused"), !sig::check_payment(&q, keys));
                 let mut q = p.clone();
                 q.hash_sig[5000] ^= 1;
-                expect(&format!("payment {i}: a changed SLH-DSA signature is refused"), !sig::check_payment(&q, &keys));
+                expect(&format!("payment {i}: a changed SLH-DSA signature is refused"), !sig::check_payment(&q, keys));
                 let mut q = p.clone();
                 let at = q.message.len() - 20;
                 q.message[at] ^= 1;
-                expect(&format!("payment {i}: a changed amount or fee is refused"), !sig::check_payment(&q, &keys));
+                expect(&format!("payment {i}: a changed amount or fee is refused"), !sig::check_payment(&q, keys));
                 let mut wrong = keys.clone();
                 wrong.hash[0] ^= 1;
                 expect(&format!("payment {i}: someone else's key is refused"), !sig::check_payment(p, &wrong));
@@ -420,8 +637,8 @@ fn selftest(path: Option<PathBuf>) -> Result<(), String> {
             other_net.max_block_size = network.max_block_size;
             let elsewhere = block::decode_block(bytes, &other_net)?;
             let p = &elsewhere.payments[0];
-            let keys = match &p.carried { Some(k) => k.clone(), None => chain.accounts[&p.from].keys.last().unwrap().clone() };
-            expect("a rehearsal payment is refused on the testnet (signatures name the network)", !sig::check_payment(p, &keys));
+            let keys = &signers[0];
+            expect("a rehearsal payment is refused on the testnet (signatures name the network)", !sig::check_payment(p, keys));
         }
         if let Some(p) = decoded.payments.iter().find(|p| p.expires != 0) {
             if !tested_expiry {
@@ -443,14 +660,23 @@ fn selftest(path: Option<PathBuf>) -> Result<(), String> {
         chain.add(bytes, now()).map_err(|e| format!("saved block refused: {e}"))?;
     }
     println!("Self-test over {} blocks: {passed} checks passed, {failed} failed", blocks.len());
-    if failed > 0 { Err("self-test failed".into()) } else { Ok(()) }
+    if !tested_expiry {
+        println!("  Not tested: an expired payment. No payment in this file has a last block");
+    }
+    if failed > 0 {
+        Err("self-test failed".into())
+    } else if !tested_block {
+        Err("nothing was tested: the file has no block with two payments".into())
+    } else {
+        Ok(())
+    }
 }
 
 // Writes valid and broken signatures, taken from real payments, with this program's verdict for each. The script
 // fuzz/check.mjs runs the JavaScript node's own library on the same cases and lists every case where they disagree.
 fn fuzz_make(count: usize, path: Option<PathBuf>) -> Result<(), String> {
     let network = rules::network("rehearsal").unwrap();
-    let blocks = store::read_records(&path.unwrap_or_else(|| here().join("data/rehearsal/blocks.dat")))?;
+    let blocks = whole_file(path)?;
     let mut chain = Chain::new(network.clone());
     let mut seed = 0x9e3779b97f4a7c15u64;
     let mut rand = move |n: usize| {
@@ -463,11 +689,10 @@ fn fuzz_make(count: usize, path: Option<PathBuf>) -> Result<(), String> {
     let mut taken = 0;
     for bytes in &blocks {
         let decoded = block::decode_block(bytes, &network)?;
-        for p in decoded.payments.iter() {
+        for (p, keys) in decoded.payments.iter().zip(signers(&chain, &decoded.payments)?) {
             if taken >= count {
                 break;
             }
-            let keys = match &p.carried { Some(k) => k.clone(), None => chain.accounts[&p.from].keys.last().unwrap().clone() };
             taken += 1;
             // ML-DSA-65 signature: c~ 48 | z 3200 | hints 61 (55 indices, then 6 running counts)
             const HINTS: usize = 3248;
@@ -519,6 +744,9 @@ fn fuzz_make(count: usize, path: Option<PathBuf>) -> Result<(), String> {
         if taken >= count {
             break;
         }
+    }
+    if taken == 0 {
+        return Err("no case was written: the file has no payments".into());
     }
     std::fs::create_dir_all(here().join("out")).ok();
     let path = here().join("out/fuzz-cases.jsonl");
