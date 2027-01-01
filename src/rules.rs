@@ -38,6 +38,9 @@ pub struct Network {
     pub checkpoints: Vec<(u64, Hash)>,
     pub genesis: Hash,
     pub expected_genesis: &'static str, // what the network publishes, so a wrong rule shows at once
+    // Upgrades at a height, not part of the genesis: RandomX instead of scrypt (randomx.rs), and the bridge (bridge.rs).
+    pub randomx: Option<crate::randomx::Switch>,
+    pub bridge: Option<crate::bridge::Rule>,
 }
 
 fn easiest(start_work: u64) -> BigUint {
@@ -77,6 +80,9 @@ fn genesis_of(n: &Network) -> Hash {
 const TESTNET_START: i64 = 1_796_256_000; // 3 December 2026, 00:00 UTC
 const REHEARSAL_START: i64 = 1_796_774_400; // 9 December 2026, 00:00 UTC
 const MAINNET_START: i64 = 1_797_259_085; // 14 December 2026, 14:38:05 UTC
+pub const MAINNET_RANDOMX_FROM: u64 = 17_180;
+pub const MAINNET_RANDOMX_START: u64 = 1_200_000;
+pub const MAINNET_BRIDGE_FROM: u64 = 7_369;
 
 pub fn network(key: &str) -> Option<Network> {
     let mainnet_reward = Reward { first: 500_000_000 * COIN / (2 * 2_102_400), halving: 2_102_400, tail: 0, burn: 25 };
@@ -108,6 +114,8 @@ pub fn network(key: &str) -> Option<Network> {
             .collect(),
             genesis: [0; 32],
             expected_genesis: "",
+            randomx: None,
+            bridge: None,
         },
         "rehearsal" => Network {
             key: "rehearsal",
@@ -125,7 +133,12 @@ pub fn network(key: &str) -> Option<Network> {
             checkpoints: vec![],
             genesis: [0; 32],
             expected_genesis: "af15e895acec8e28cd2e50bbeb7d5a036d668eba87723c2b601eb82780aea7cf",
+            randomx: None,
+            bridge: None,
         },
+        // Mainnet: the rehearsal's rules under its own name and start (14 Dec 2026, 14:38:05 UTC); a checkpoint at block 5,820
+        // (node 1.0.2 on); the bridge from block 7,369 (node 1.2.0); RandomX from block 17,180 (node 1.1.0), its difficulty
+        // starting again at 1,200,000 tries a block.
         "mainnet" => Network {
             key: "mainnet",
             name: "nostra-mainnet-1",
@@ -139,13 +152,22 @@ pub fn network(key: &str) -> Option<Network> {
             reserve: 500_000_000 * COIN,
             ease_from_newest: true,
             max_behind: Some(MAX_AHEAD),
-            checkpoints: vec![],
+            checkpoints: vec![(5820, hash_from_hex("8e001ce2fc0b3731846484eb56a4cfaeaa89aa85d713dc1409fb6987130ce292").unwrap())],
             genesis: [0; 32],
             expected_genesis: "cb1732f5204bf3b933d01f6a96f822279ccd11bceceb9ca20cd7baae2af72967",
+            randomx: Some(crate::randomx::Switch {
+                from: MAINNET_RANDOMX_FROM,
+                start: easiest(MAINNET_RANDOMX_START),
+                start_work: MAINNET_RANDOMX_START,
+            }),
+            bridge: None, // set below: its signatures name the genesis
         },
         _ => return None,
     };
     n.genesis = genesis_of(&n);
+    if n.key == "mainnet" {
+        n.bridge = Some(crate::bridge::Rule::mainnet(MAINNET_BRIDGE_FROM, crate::bridge::mainnet_signers().ok()?).ok()?);
+    }
     Some(n)
 }
 

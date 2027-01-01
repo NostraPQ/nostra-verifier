@@ -92,3 +92,26 @@ fn options_nobody_knows_are_refused() {
         assert!(read(bad).is_err(), "{bad}");
     }
 }
+
+// A branch judged by its headers alone (peer.rs) must get the same work as the chain those blocks make.
+#[test]
+fn branch_work_from_headers_equals_the_chain() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/rehearsal-1316.dat");
+    let blocks = crate::store::read_records(&path).unwrap().blocks;
+    let mut chain = Chain::new(rules::network("rehearsal").unwrap());
+    for b in &blocks[..1000] {
+        chain.add(b, 2_000_000_000).unwrap();
+    }
+    let mut full = chain.clone();
+    for b in &blocks[1000..] {
+        full.add(b, 2_000_000_000).unwrap();
+    }
+    let headers: Vec<_> = blocks[1000..].iter().map(|b| block::decode_header(&b[..block::HEADER_SIZE]).unwrap()).collect();
+    assert_eq!(full.branch_work(1000, &headers, 2_000_000_000).unwrap(), full.tip().work);
+    assert_eq!(chain.branch_work(1000, &headers, 2_000_000_000).unwrap(), full.tip().work);
+    let mut bad = headers.clone();
+    let mut bytes = bad[10].bytes;
+    bytes[116] ^= 1;
+    bad[10] = block::decode_header(&bytes).unwrap();
+    assert!(chain.branch_work(1000, &bad, 2_000_000_000).is_err());
+}

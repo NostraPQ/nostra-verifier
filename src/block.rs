@@ -191,6 +191,9 @@ pub fn decode_payment(bytes: &[u8], network: &Network) -> Result<Payment, String
 pub struct Block {
     pub header: Header,
     pub payments: Vec<Payment>,
+    // Bridge items (forms 5 and 6, bridge.rs), in body order. They change only the bridge's state, and a release's coins
+    // are paid at the start of a later block, so where they sit among the payments changes nothing.
+    pub bridge: Vec<crate::bridge::Item>,
     pub size: usize,
 }
 
@@ -203,7 +206,9 @@ pub fn decode_block(bytes: &[u8], network: &Network) -> Result<Block, String> {
     let mut at = 0usize;
     let mut sizes = vec![];
     while at < body.len() {
-        match size_of(body[at]) {
+        // A payment (forms 1-4), or on a network with a bridge, a bridge item (forms 5-6, sized by their content).
+        let size = size_of(body[at]).or_else(|| crate::bridge::size_at(body, at, network));
+        match size {
             Some(size) if at + size <= body.len() => {
                 sizes.push((at, size));
                 at += size;
@@ -215,9 +220,15 @@ pub fn decode_block(bytes: &[u8], network: &Network) -> Result<Block, String> {
     if payments_hash(body) != header.payments {
         return Err("payments don't match the header".into());
     }
-    let payments = sizes
-        .into_iter()
-        .map(|(at, size)| decode_payment(&body[at..at + size], network))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Block { header, payments, size: bytes.len() })
+    let mut payments = vec![];
+    let mut bridge = vec![];
+    for (at, size) in sizes {
+        let one = &body[at..at + size];
+        if size_of(one[0]).is_some() {
+            payments.push(decode_payment(one, network)?);
+        } else {
+            bridge.push(crate::bridge::decode_item(one, network)?);
+        }
+    }
+    Ok(Block { header, payments, bridge, size: bytes.len() })
 }

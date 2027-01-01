@@ -144,7 +144,8 @@ pub fn compare_blocks(chain: &Chain, api: &str, from: u64, upto: u64, report: &m
         report.same(&format!("{w} id"), hex(&ours.id), text(row, "id"));
         report.same(&format!("{w} time"), ours.time, text(row, "time"));
         report.same(&format!("{w} miner"), address(&ours.miner), text(row, "miner"));
-        report.same(&format!("{w} payments"), ours.records.len(), text(row, "payments"));
+        // the list counts bridge items too (the block's own payment list doesn't show them)
+        report.same(&format!("{w} payments"), ours.records.len() + ours.bridge_items, text(row, "payments"));
         if ours.size > 0 {
             // 0: a block rebuilt from the API, whose byte size we can't know
             report.same(&format!("{w} size"), ours.size, text(row, "size"));
@@ -213,6 +214,7 @@ pub fn compare_state(chain: &Chain, api: &str, report: &mut Report) -> Result<bo
     let supply = find(&format!("{api}/supply"))?;
     let h = tip.height;
     let waiting = chain.waiting();
+    let claimed = chain.bridge.claimed; // paid out by the bridge, from the reserve
     let has_supply = supply.is_some() || !older_api(chain);
     if has_supply {
         let supply = supply.unwrap_or_default();
@@ -221,16 +223,28 @@ pub fn compare_state(chain: &Chain, api: &str, report: &mut Report) -> Result<bo
         r.same("supply burned (formula)", n.burned(h), text(&supply, "burned"));
         r.same("supply burned (added up block by block)", chain.burned_total, text(&supply, "burned"));
         r.same("supply waiting", waiting, text(&supply, "waiting"));
-        r.same("supply circulating", n.mined(h) - waiting, text(&supply, "circulating"));
+        r.same("supply circulating (mined - waiting + paid by the bridge)", n.mined(h) - waiting + claimed, text(&supply, "circulating"));
         r.same("supply reserve", n.reserve, text(&supply["reserve"], "set"));
+        if n.bridge.is_some() {
+            let b = &chain.bridge;
+            r.same("supply reserve claimed", b.claimed, text(&supply["reserve"], "claimed"));
+            r.same("supply reserve pending", b.pending_amount, text(&supply["reserve"], "pending"));
+            r.same("supply reserve left", b.reserve_left(n), text(&supply["reserve"], "left"));
+            r.same("supply reserve voided", b.voided, text(&supply["reserve"], "voided"));
+        }
         r.same("supply total", n.mined(h) + n.reserve, text(&supply, "total"));
         r.same("supply limit", n.supply_limit().map(|l| l.to_string()).unwrap_or("null".into()), text(&supply, "limit"));
     }
     r.same("mined added up block by block = the schedule's formula", chain.rewards_paid, n.mined(h));
     r.same("burned added up block by block = the schedule's formula", chain.burned_total, n.burned(h));
-    // Nothing is made out of thin air: all balances, with what waits, add up to every reward paid.
+    // Nothing is made out of thin air: all balances, with what waits, add up to every reward paid plus what the
+    // bridge paid out of the reserve.
     let held: u128 = chain.accounts.values().map(|a| a.balance).sum::<u128>() + waiting;
-    r.same("all balances + waiting rewards = rewards paid", held, chain.rewards_paid);
+    r.same("all balances + waiting rewards = rewards paid + bridge payouts", held, chain.rewards_paid + claimed);
+    let mut bridge_note = String::new();
+    if let Some(rule) = &n.bridge {
+        bridge_note = compare_bridge(chain, rule, api, &mut r)?;
+    }
 
     // Every account the JS node lists, and every one we know.
     let mut ours: BTreeSet<Hash> = chain.accounts.keys().copied().collect();
@@ -297,9 +311,9 @@ pub fn compare_state(chain: &Chain, api: &str, report: &mut Report) -> Result<bo
         return Ok(false);
     }
     report.checked.push(format!(
-        "state at block {h} (tip {}): status, {}{} accounts with {} fields each",
+        "state at block {h} (tip {}): status, {}{bridge_note}{} accounts with {} fields each",
         hex(&tip.id),
-        if has_supply { "supply (9 numbers), " } else { "" },
+        if has_supply { if n.bridge.is_some() { "supply (13 numbers), " } else { "supply (9 numbers), " } } else { "" },
         ours.len(),
         if without_sent == 0 { 8 } else { 7 }
     ));
@@ -366,4 +380,73 @@ pub fn block_from_view(v: &Value) -> Result<(Vec<u8>, Vec<crate::chain::Record>)
 
 pub fn block_from_api(api: &str, height: u64) -> Result<(Vec<u8>, Vec<crate::chain::Record>), String> {
     block_from_view(&get(&format!("{api}/blocks/{height}"))?)
+}
+
+// The bridge at the tip against the JS node's /bridge and /bridge/releases: the rule's settings, its state, and every
+// release and control on the chain. Gives a short note for the report.
+fn compare_bridge(chain: &Chain, rule: &crate::bridge::Rule, api: &str, r: &mut Report) -> Result<String, String> {
+    let b = &chain.bridge;
+    let h = chain.tip().height;
+    let v = get(&format!("{api}/bridge"))?;
+    r.same("bridge height", h, text(&v, "height"));
+    r.same("bridge from", rule.from, text(&v, "from"));
+    r.same("bridge set id", hex(&rule.set_id), text(&v, "setId"));
+    let prints: Vec<String> = rule.fingerprints().iter().map(|f| hex(f)).collect();
+    let theirs: Vec<String> = v["signers"].as_array().cloned().unwrap_or_default().iter().map(|x| x.as_str().unwrap_or("").to_string()).collect();
+    r.same("bridge signer fingerprints", prints.join(","), theirs.join(","));
+    r.same("bridge threshold/pause/resume", format!("{}/{}/{}", rule.threshold, rule.pause, rule.resume), format!("{}/{}/{}", text(&v, "threshold"), text(&v, "pause"), text(&v, "resume")));
+    r.same("bridge source chain", rule.chain_id, text(&v["source"], "chainId"));
+    r.same("bridge source vault", format!("0x{}", hex(&rule.vault)), text(&v["source"], "vault"));
+    r.same("bridge wait", rule.wait, text(&v, "wait"));
+    r.same("bridge first lock", rule.first_lock, text(&v, "firstLock"));
+    r.same("bridge window limit", rule.limit, text(&v["window"], "limit"));
+    r.same("bridge next lock", b.next, text(&v, "next"));
+    r.same("bridge credited", b.credited, text(&v, "credited"));
+    r.same("bridge paused", b.paused, text(&v, "paused"));
+    r.same("bridge controls", b.controls, text(&v, "controls"));
+    r.same("bridge window used (for the next block)", b.window_used(h + 1, rule), text(&v["window"], "used"));
+    r.same("bridge reserve claimed", b.claimed, text(&v["reserve"], "claimed"));
+    r.same("bridge reserve pending", b.pending_amount, text(&v["reserve"], "pending"));
+    r.same("bridge reserve voided", b.voided, text(&v["reserve"], "voided"));
+    let pending: Vec<String> = b.pending.iter().map(|p| format!("{}:{}:{}:{}", p.first, p.entries.len(), p.total, p.at)).collect();
+    let theirs: Vec<String> = v["pending"].as_array().cloned().unwrap_or_default().iter().map(|p| format!("{}:{}:{}:{}", text(p, "first"), text(p, "count"), text(p, "total"), text(p, "at"))).collect();
+    r.same("bridge pending batches", pending.join(","), theirs.join(","));
+    // Every item on the chain.
+    let list = get(&format!("{api}/bridge/releases?limit=10000"))?;
+    let batches = list["batches"].as_array().cloned().unwrap_or_default();
+    let controls = list["controls"].as_array().cloned().unwrap_or_default();
+    let ours_releases: Vec<_> = chain.bridge_log.iter().filter(|l| l.release).collect();
+    let ours_controls: Vec<_> = chain.bridge_log.iter().filter(|l| !l.release).collect();
+    r.same("bridge release batches on the chain", ours_releases.len(), batches.len());
+    r.same("bridge controls on the chain", ours_controls.len(), controls.len());
+    let bits = |x: u8| (0..8).filter(|i| x >> i & 1 == 1).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let list_bits = |x: &Value| x["signers"].as_array().cloned().unwrap_or_default().iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let mut paid_entries = 0;
+    for (ours, theirs) in ours_releases.iter().zip(batches.iter()) {
+        let w = format!("bridge release at block {}", ours.height);
+        r.same(&format!("{w} height"), ours.height, text(theirs, "height"));
+        r.same(&format!("{w} id"), hex(&ours.id), text(theirs, "id"));
+        r.same(&format!("{w} first lock"), ours.first, text(theirs, "first"));
+        r.same(&format!("{w} count"), ours.count, text(theirs, "count"));
+        r.same(&format!("{w} signers"), bits(ours.signers), list_bits(theirs));
+        let entries = theirs["entries"].as_array().cloned().unwrap_or_default();
+        let total: u128 = entries.iter().map(|e| text(e, "amount").parse::<u128>().unwrap_or(0)).sum();
+        r.same(&format!("{w} total"), ours.amount, total);
+        for e in &entries {
+            let lock: u64 = text(e, "lock").parse().unwrap_or(0);
+            let status = if lock < b.credited { "paid" } else { "pending" }; // no resume after the opening one voids anything here
+            r.same(&format!("{w} lock {lock} status"), status, text(e, "status"));
+            paid_entries += (status == "paid") as usize;
+        }
+    }
+    for (ours, theirs) in ours_controls.iter().zip(controls.iter()) {
+        let w = format!("bridge control at block {}", ours.height);
+        r.same(&format!("{w} height"), ours.height, text(theirs, "height"));
+        r.same(&format!("{w} id"), hex(&ours.id), text(theirs, "id"));
+        r.same(&format!("{w} sequence"), ours.first, text(theirs, "sequence"));
+        r.same(&format!("{w} action"), if ours.count == 1 { "pause" } else { "resume" }, text(theirs, "action"));
+        r.same(&format!("{w} voidFrom"), ours.amount, text(theirs, "voidFrom"));
+        r.same(&format!("{w} signers"), bits(ours.signers), list_bits(theirs));
+    }
+    Ok(format!("the bridge (settings, state, {} releases with {paid_entries} locks paid, {} controls), ", ours_releases.len(), ours_controls.len()))
 }

@@ -7,12 +7,16 @@
 //   nostra-rs file --network testnet <blocks.dat> [--api URL] [--then-api]
 //   nostra-rs selftest [blocks.dat]
 //   nostra-rs fuzz-make [payments] [blocks.dat]
+//   nostra-rs randomx
+//   nostra-rs mainnet-test [blocks.dat]
 mod api;
 mod block;
+mod bridge;
 mod bytes;
 mod chain;
 mod difficulty;
 mod peer;
+mod randomx;
 mod rules;
 mod sig;
 mod store;
@@ -84,7 +88,9 @@ fn main() {
             let count = w.first().map_or(Ok(60), |n| n.parse().ok().filter(|n| *n > 0).ok_or(format!("{n} is not a number of payments")))?;
             fuzz_make(count, w.get(1).map(PathBuf::from))
         }),
-        _ => Err("usage: nostra-rs acvp [folder] | sync --network mainnet|testnet|rehearsal --peer host:port [--api URL] [--follow MINUTES] | file --network testnet <blocks.dat> [--api URL] [--then-api] | selftest [blocks.dat] | fuzz-make [payments] [blocks.dat]".into()),
+        Some("randomx") => words(&args, &[], &[], 0).and_then(|_| randomx_check()),
+        Some("mainnet-test") => words(&args, &[], &[], 1).and_then(|w| mainnet_test(w.first().map(PathBuf::from))),
+        _ => Err("usage: nostra-rs acvp [folder] | sync --network mainnet|testnet|rehearsal --peer host:port [--api URL] [--follow MINUTES] | file --network testnet <blocks.dat> [--api URL] [--then-api] | selftest [blocks.dat] | fuzz-make [payments] [blocks.dat] | randomx | mainnet-test [blocks.dat]".into()),
     };
     if let Err(e) = result {
         eprintln!("Error: {e}");
@@ -100,7 +106,32 @@ fn network_from(args: &[String]) -> Result<rules::Network, String> {
         return Err(format!("the rules give genesis {genesis}, but the network's is {}", network.expected_genesis));
     }
     println!("Network {} ({}), genesis {genesis}", network.name, network.key);
+    if let Some(s) = &network.randomx {
+        let n = randomx::self_check()?;
+        println!("RandomX from block {} (difficulty restarting at {} tries a block); RandomX's own {n} test vectors give the right hashes here", s.from, s.start_work);
+    }
+    if let Some(rule) = &network.bridge {
+        // The signer set's id as the node's rules and its API name it: a wrong key copied here would change it.
+        const MAINNET_SET_ID: &str = "2894789e1c648e96e9520b5a2e4e76a6988ac129c9edc9f04814c7c674bf71e7";
+        if network.key == "mainnet" && hex(&rule.set_id) != MAINNET_SET_ID {
+            return Err(format!("the bridge signer set gives id {}, not {MAINNET_SET_ID}", hex(&rule.set_id)));
+        }
+        println!("Bridge from block {}: {} of {} signers to release, {} to pause, {} to resume, set {}", rule.from, rule.threshold, rule.signers.len(), rule.pause, rule.resume, hex(&rule.set_id));
+    }
     Ok(network)
+}
+
+// RandomX's own test vectors through this build, and how long one light-mode hash takes here.
+fn randomx_check() -> Result<(), String> {
+    let started = Instant::now();
+    let n = randomx::self_check()?;
+    println!("RandomX v1.2.1: {n} of {n} of its own test vectors give the right hash ({:.2}s, the first builds a 256 MiB cache)", started.elapsed().as_secs_f64());
+    let started = Instant::now();
+    for i in 0..50u8 {
+        randomx::raw_hash(b"test key 000", &[i; 117])?;
+    }
+    println!("50 hashes of 117 bytes with one key: {:.1} ms a hash", started.elapsed().as_secs_f64() * 20.0);
+    Ok(())
 }
 
 // NIST's ACVP answers for both signatures, from the same files the JavaScript node's tests use.
@@ -193,8 +224,12 @@ fn sync(args: &[String]) -> Result<(), String> {
     }
     drop(saved);
     println!("Connecting to {peer_address} as a plain peer (no mining, nothing sent but requests) ...");
-    let mut peer = peer::Peer::connect(&peer_address, &chain)?;
-    let added = peer.sync(&mut chain, &mut store, |c| progress(c, started))?;
+    let mut peer = dial(&peer_address, &chain)?;
+    let mut redials = 0;
+    let added = sync_with_redial(&mut peer, &peer_address, &mut chain, &mut store, started, &mut redials)?;
+    if redials > 0 {
+        println!("The other node closed the link {redials} time(s) (a busy node makes room that way); each time it was dialled again and the download went on from our tip, every block still checked once, in order.");
+    }
     let tip = chain.tip();
     println!(
         "Caught up: {} new blocks, tip {} at height {}, {} signatures checked, {:.0}s",
@@ -267,6 +302,47 @@ fn sync(args: &[String]) -> Result<(), String> {
     finish(&chain, &report)
 }
 
+// Whether an error is only the link going down (a busy node may close the link of a peer that only asks), not a
+// refused block or a node on another chain.
+fn link_error(e: &str) -> bool {
+    e.starts_with("connection closed") || e.starts_with("nothing heard") || e.contains("os error") || e.contains("timed out")
+}
+
+// Catches up, dialling again when the link goes down, at most 300 times in a run. Blocks are only ever taken in order
+// from our tip, and each is checked once. Any other error ends the run.
+fn sync_with_redial(peer: &mut peer::Peer, address: &str, chain: &mut Chain, store: &mut Store, started: Instant, redials: &mut u32) -> Result<u64, String> {
+    let start = chain.tip().height;
+    loop {
+        match peer.sync(chain, store, |c| progress(c, started)) {
+            Ok(_) => return Ok(chain.tip().height - start),
+            Err(e) if *redials < 300 && link_error(&e) => {
+                *redials += 1;
+                println!("  at block {}: {e}; dialling again ({redials})", chain.tip().height);
+                std::thread::sleep(Duration::from_secs(3));
+                *peer = dial(address, chain)?;
+            }
+            Err(e) => return Err(format!("at block {}: {e}", chain.tip().height)),
+        }
+    }
+}
+
+// A full node turns a newcomer away at once when all its places are taken: try again every 20 s, for up to 15 minutes.
+// Nothing listening at the address (connection refused) ends it at once.
+fn dial(address: &str, chain: &Chain) -> Result<peer::Peer, String> {
+    let mut tries = 0;
+    loop {
+        match peer::Peer::connect(address, chain) {
+            Ok(p) => return Ok(p),
+            Err(e) if tries < 45 && link_error(&e) && !e.contains("refused") => {
+                tries += 1;
+                println!("  could not connect ({e}); trying again in 20 s ({tries})");
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // Compares the state at the tip, and every block that wasn't compared yet, with the API. What can't be compared is
 // written down as a difference: it must not look like "all the same".
 fn compare_all(peer: &mut peer::Peer, chain: &mut Chain, store: &mut Store, api: &str, tries: usize, lost: &mut Option<String>, report: &mut api::Report) {
@@ -311,6 +387,17 @@ fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
     println!("  signatures checked: {}", chain.signatures_checked);
     println!("  total work: {}", tip.work);
     println!("  rewards paid: {}  burned: {}  accounts: {}", chain.rewards_paid, chain.burned_total, chain.accounts.len());
+    let (builds, hashes) = randomx::counts();
+    if let Some(s) = chain.network.randomx.as_ref().filter(|s| tip.height >= s.from) {
+        println!("  RandomX: blocks {}-{} checked with RandomX ({hashes} hashes, {builds} caches built)", s.from, tip.height);
+    }
+    if chain.network.bridge.is_some() {
+        let b = &chain.bridge;
+        println!(
+            "  bridge: {} releases and {} controls checked ({} signatures), every lock below {} paid, next lock {}, {} N paid out of the reserve, {} N pending, paused: {}",
+            chain.bridge_seen.0, chain.bridge_seen.1, chain.bridge_seen.2, b.credited, b.next, bridge::coins(b.claimed), bridge::coins(b.pending_amount), b.paused
+        );
+    }
     for line in &report.checked {
         println!("  compared: {line}");
     }
@@ -328,7 +415,7 @@ fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
     std::fs::create_dir_all(&out).ok();
     let path = out.join(format!("{}-{}.txt", chain.network.key, tip.height));
     let mut text = format!(
-        "network {}\nblocks {}\ntip {}\nsignatures {}\nwork {}\nrewards {}\nburned {}\naccounts {}\n",
+        "network {}\nblocks {}\ntip {}\nsignatures {}\nwork {}\nrewards {}\nburned {}\naccounts {}\nrandomx hashes {hashes} caches {builds}\nbridge releases {} controls {} signatures {} credited {} claimed {}\n",
         chain.network.name,
         tip.height,
         hex(&tip.id),
@@ -336,7 +423,12 @@ fn finish(chain: &Chain, report: &api::Report) -> Result<(), String> {
         tip.work,
         chain.rewards_paid,
         chain.burned_total,
-        chain.accounts.len()
+        chain.accounts.len(),
+        chain.bridge_seen.0,
+        chain.bridge_seen.1,
+        chain.bridge_seen.2,
+        chain.bridge.credited,
+        chain.bridge.claimed
     );
     for line in &report.checked {
         text.push_str(&format!("compared: {line}\n"));
@@ -753,4 +845,265 @@ fn fuzz_make(count: usize, path: Option<PathBuf>) -> Result<(), String> {
     std::fs::write(&path, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
     println!("{} cases from {taken} real payments written to {}", lines.len(), path.display());
     Ok(())
+}
+
+// Proof that the RandomX and bridge checks refuse what they must, on real mainnet blocks saved by `sync --network mainnet`.
+// Each tampered block or item is checked on a copy of the chain as it was right before the real one. Nothing is sent.
+// `path`: the blocks.dat to use (default data/mainnet/blocks.dat, as `sync --network mainnet` writes it).
+fn mainnet_test(path: Option<PathBuf>) -> Result<(), String> {
+    use bridge::Item;
+    let network = rules::network("mainnet").ok_or("no mainnet rules")?;
+    let rx = network.randomx.clone().unwrap();
+    let rule = network.bridge.clone().unwrap();
+    randomx::self_check()?;
+    let blocks = whole_file(Some(path.unwrap_or_else(|| here().join("data").join("mainnet").join("blocks.dat"))))?;
+    println!("{} saved mainnet blocks", blocks.len());
+    let mut chain = Chain::new(network.clone());
+    let (mut passed, mut failed) = (0, 0);
+    let mut expect = |what: &str, ok: bool, detail: String| {
+        if ok {
+            passed += 1;
+            println!("  ok: {what}{}", if detail.is_empty() { String::new() } else { format!(" ({detail})") });
+        } else {
+            failed += 1;
+            println!("  FAILED: {what} ({detail})");
+        }
+    };
+    let refused = |r: &Result<num_bigint::BigUint, chain::Refusal>| match r {
+        Ok(_) => (false, "accepted".to_string()),
+        Err(e) => (true, e.reason.clone()),
+    };
+    let header_at = |bytes: &[u8]| block::decode_header(&bytes[..block::HEADER_SIZE]).unwrap();
+    let period = randomx::KEY_EVERY;
+    // The RandomX blocks to tamper with: the first, the last and first around each key change, and the newest saved.
+    let mut rx_heights = vec![rx.from, rx.from + 1];
+    let mut k = randomx::key_height(rx.from) + period + randomx::KEY_LAG;
+    while k + 1 <= blocks.len() as u64 {
+        rx_heights.push(k);
+        rx_heights.push(k + 1);
+        k += period;
+    }
+    rx_heights.push(blocks.len() as u64);
+    let first_release = chain_first(&blocks, &network, true);
+    let first_control = chain_first(&blocks, &network, false);
+    println!("RandomX blocks to tamper with: {rx_heights:?}; first bridge control at {first_control:?}, first release at {first_release:?}");
+    let mut release_item: Option<Item> = None;
+    let mut release_height = 0;
+    for bytes in &blocks {
+        let h = chain.tip().height + 1;
+        let parent = chain.tip().id;
+        let past = chain.past(h - 1);
+        if h == rx.from - 1 || rx_heights.contains(&h) {
+            let header = header_at(bytes);
+            let key = chain.key_for(h);
+            println!("Block {h} ({}):", if h >= rx.from { format!("RandomX, key = id of block {}", randomx::key_height(h)) } else { "scrypt, the last before the switch".into() });
+            let real = chain::check_header(&network, &header, &parent, &past, now(), key.as_ref());
+            expect("the real header passes", real.is_ok(), String::new());
+            let mut no_rx = network.clone();
+            no_rx.randomx = None;
+            let as_scrypt = chain::check_header(&no_rx, &header, &parent, &past, now(), None);
+            if h >= rx.from {
+                let (ok, why) = refused(&as_scrypt);
+                expect("checked as scrypt instead (no switch), it is refused", ok, why);
+                let mut tampered = bytes.clone();
+                tampered[116] ^= 1;
+                let t = header_at(&tampered);
+                let (ok, why) = refused(&chain::check_header(&network, &t, &parent, &past, now(), key.as_ref()));
+                expect("a changed nonce is refused", ok, why);
+                let (ok, why) = match chain.clone().add(&tampered, now()) {
+                    Ok(_) => (false, "accepted".into()),
+                    Err(e) => (true, e),
+                };
+                expect("... also as a whole block", ok, why);
+                let mut tampered = bytes.clone();
+                tampered[69] ^= 1; // the miner's address: someone else claiming the block
+                let t = header_at(&tampered);
+                let (ok, why) = refused(&chain::check_header(&network, &t, &parent, &past, now(), key.as_ref()));
+                expect("another miner address on the same work is refused", ok, why);
+                let kh = randomx::key_height(h);
+                let wrong_keys: Vec<(String, Hash)> = [
+                    (kh.checked_sub(period), "the key before"),
+                    (Some(kh + period).filter(|x| *x < h), "the next key"),
+                    (Some(h - 1), "the parent's id"),
+                ]
+                .into_iter()
+                .filter_map(|(x, name)| x.filter(|x| *x != kh).map(|x| (format!("{name} (block {x})"), chain.best[x as usize].id)))
+                .collect();
+                for (name, wrong) in wrong_keys {
+                    let (ok, why) = refused(&chain::check_header(&network, &header, &parent, &past, now(), Some(&wrong)));
+                    expect(&format!("the real header with {name} as key is refused"), ok, why);
+                }
+                let (ok, why) = refused(&chain::check_header(&network, &header, &parent, &past, now(), None));
+                expect("without a key it is not taken", ok, why);
+            } else {
+                expect("the last scrypt block still passes as scrypt", as_scrypt.is_ok(), String::new());
+            }
+        }
+        if Some(h) == first_control {
+            let decoded = block::decode_block(bytes, &network)?;
+            let item = decoded.bridge[0].clone();
+            println!("Block {h}: the opening resume (bridge control 0)");
+            let mut entry = chain.tip().clone();
+            entry.height = h;
+            let try_item = |it: Item| chain.clone().apply_with(&mut entry.clone(), &[], &[it]);
+            expect("the real control passes", try_item(item.clone()).is_ok(), String::new());
+            for (what, pos) in [("a changed ML-DSA signature", 100usize), ("a changed SLH-DSA signature", 3309 + 5000)] {
+                let mut it = item.clone();
+                if let Item::Control { pairs, .. } = &mut it {
+                    if pos < 3309 { pairs[2].lattice[pos] ^= 1 } else { pairs[2].hash[pos - 3309] ^= 1 }
+                }
+                let r = try_item(it);
+                expect(&format!("control with {what} is refused"), r.is_err(), r.err().unwrap_or_default());
+            }
+            let mut it = item.clone();
+            if let Item::Control { void_from, message, .. } = &mut it {
+                *void_from = 1;
+                *message = bridge::control_message(&network, &rule, 2, 0, 1);
+            }
+            let r = try_item(it);
+            expect("an opening resume below the first lock (voidFrom 1) is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Control { void_from, message, .. } = &mut it {
+                *void_from = 3;
+                *message = bridge::control_message(&network, &rule, 2, 0, 3);
+            }
+            let r = try_item(it);
+            expect("the same resume with voidFrom changed (3, not 4) is refused: not what was signed", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Control { sequence, .. } = &mut it {
+                *sequence = 1;
+            }
+            let r = try_item(it);
+            expect("a control with the wrong sequence is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Control { pairs, signers, .. } = &mut it {
+                for p in pairs.iter_mut() {
+                    p.index = (p.index + 7) % 8; // each signature now said to be from the signer before
+                }
+                *signers = signers.rotate_right(1);
+            }
+            let r = try_item(it);
+            expect("the same signatures under other signers' names are refused", r.is_err(), r.err().unwrap_or_default());
+            let r = block::decode_block(bytes, &rules::network("rehearsal").unwrap());
+            expect("a block holding a bridge item is refused on a network without a bridge", r.is_err(), r.err().unwrap_or_default());
+        }
+        if Some(h) == first_release {
+            let decoded = block::decode_block(bytes, &network)?;
+            let item = decoded.bridge[0].clone();
+            release_item = Some(item.clone());
+            release_height = h;
+            println!("Block {h}: the first release batch");
+            let mut entry = chain.tip().clone();
+            entry.height = h;
+            let try_at = |it: Item, height: u64| {
+                let mut e = entry.clone();
+                e.height = height;
+                chain.clone().apply_with(&mut e, &[], &[it])
+            };
+            expect("the real release passes", try_at(item.clone(), h).is_ok(), String::new());
+            let r = chain.clone().apply_with(&mut entry.clone(), &[], &[item.clone(), item.clone()]);
+            expect("the same batch twice in a block is refused", r.is_err(), r.err().unwrap_or_default());
+            for (what, pos) in [("a changed ML-DSA signature", 7usize), ("a changed SLH-DSA signature", 3309 + 7000)] {
+                for signer in [0usize, 5] {
+                    let mut it = item.clone();
+                    if let Item::Release { pairs, .. } = &mut it {
+                        if pos < 3309 { pairs[signer].lattice[pos] ^= 1 } else { pairs[signer].hash[pos - 3309] ^= 1 }
+                    }
+                    let r = try_at(it, h);
+                    expect(&format!("release with {what} (signer {signer}) is refused"), r.is_err(), r.err().unwrap_or_default());
+                }
+            }
+            let mut it = item.clone();
+            if let Item::Release { entries, total, message, first, epoch, .. } = &mut it {
+                entries[0].1 += 1;
+                *total += 1;
+                *message = bridge::release_message(&network, &rule, *first, *epoch, entries);
+            }
+            let r = try_at(it, h);
+            expect("release with its amount raised by one unit is refused (not what was signed)", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Release { entries, message, first, epoch, .. } = &mut it {
+                entries[0].0[31] ^= 1;
+                *message = bridge::release_message(&network, &rule, *first, *epoch, entries);
+            }
+            let r = try_at(it, h);
+            expect("release to another address is refused (not what was signed)", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Release { first, .. } = &mut it {
+                *first += 1;
+            }
+            let r = try_at(it, h);
+            expect("release for the wrong lock number is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Release { epoch, .. } = &mut it {
+                *epoch = 0;
+            }
+            let r = try_at(it, h);
+            expect("release signed for epoch 0 (before the resume) is refused", r.is_err(), r.err().unwrap_or_default());
+            let r = try_at(item.clone(), rule.from - 1);
+            expect("the release one block before the bridge's start is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Release { entries, total, .. } = &mut it {
+                entries[0].1 = rule.min_amount - 1;
+                *total = rule.min_amount - 1;
+            }
+            let r = try_at(it, h);
+            expect("a lock below the vault's minimum is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut it = item.clone();
+            if let Item::Release { entries, .. } = &mut it {
+                entries[0].0[..12].fill(0);
+            }
+            let r = try_at(it, h);
+            expect("an address starting with 12 zero bytes is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut paused = chain.clone();
+            paused.bridge.paused = true;
+            let r = paused.apply_with(&mut entry.clone(), &[], &[item.clone()]);
+            expect("a release while the bridge is paused is refused", r.is_err(), r.err().unwrap_or_default());
+            let mut full = chain.clone();
+            full.bridge.recent.push((h - 1, rule.limit));
+            let r = full.apply_with(&mut entry.clone(), &[], &[item.clone()]);
+            expect("a release past the window's 50 M limit is refused", r.is_err(), r.err().unwrap_or_default());
+        }
+        if release_item.is_some() && (h == release_height + rule.wait - 1 || h == release_height + rule.wait) {
+            chain.add(bytes, now()).map_err(|e| format!("saved block {h} refused: {e}"))?;
+            let credits = chain.tip().credits.len();
+            let due = h == release_height + rule.wait;
+            expect(&format!("the batch of block {release_height} is paid at block {h}: {}", if due { "yes" } else { "not yet" }), (credits > 0) == due, format!("{credits} credits"));
+            continue;
+        }
+        chain.add(bytes, now()).map_err(|e| format!("saved block {h} refused: {e}"))?;
+    }
+    // A chain change is first judged by its headers alone (peer.rs): from a fork below two key changes, the headers of
+    // our own newest blocks must give exactly our work, with keys from our chain and from the branch itself.
+    let tip = chain.tip().height;
+    if tip > rx.from + 2 * period {
+        let fork = (tip - 2 * period).max(rx.from);
+        let headers: Vec<block::Header> = blocks[fork as usize..].iter().map(|b| header_at(b)).collect();
+        println!("Headers {}-{tip} as another node's branch after block {fork}:", fork + 1);
+        let work = chain.branch_work(fork, &headers, now());
+        expect("their work, from the headers alone, equals our chain's", work.as_ref().is_ok_and(|w| *w == chain.tip().work), work.err().unwrap_or_default());
+        let mut bad = headers.clone();
+        let last = bad.len() - 1;
+        let mut bytes = bad[last].bytes;
+        bytes[116] ^= 1;
+        bad[last] = header_at(&bytes);
+        let r = chain.branch_work(fork, &bad, now());
+        expect("the same branch with a changed nonce in its last header is refused", r.is_err(), r.err().unwrap_or_default());
+    }
+    let (builds, hashes) = randomx::counts();
+    println!("Mainnet test over {} blocks: {passed} checks passed, {failed} failed ({hashes} RandomX hashes, {builds} caches built)", blocks.len());
+    if failed > 0 {
+        Err("mainnet test failed".into())
+    } else {
+        Ok(())
+    }
+}
+
+// The height of the first block holding a bridge release (or control), from the saved blocks.
+fn chain_first(blocks: &[Vec<u8>], network: &rules::Network, release: bool) -> Option<u64> {
+    let from = network.bridge.as_ref()?.from as usize;
+    blocks.iter().enumerate().skip(from.saturating_sub(1)).find_map(|(i, b)| {
+        let d = block::decode_block(b, network).ok()?;
+        d.bridge.iter().any(|it| matches!(it, bridge::Item::Release { .. }) == release).then_some(i as u64 + 1)
+    })
 }
