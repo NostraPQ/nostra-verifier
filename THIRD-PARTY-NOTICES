@@ -1,0 +1,9 @@
+nostra-verifier includes third-party code under its own licence.
+
+RandomX v1.2.1
+  Where:   vendor/RandomX-1.2.1 (the src/ folder, LICENSE and README.md of the v1.2.1 release, unchanged)
+  From:    https://github.com/tevador/RandomX (tag v1.2.1)
+  Licence: BSD 3-Clause. The full text, with its copyright lines, is in vendor/RandomX-1.2.1/LICENSE.
+  Use:     build.rs compiles it into nostra-rs to hash mainnet blocks from block 17,180 in light mode.
+
+The Rust crates this program uses (Cargo.lock) are downloaded by cargo and are not part of this repository.

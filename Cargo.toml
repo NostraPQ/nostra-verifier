@@ -20,5 +20,9 @@ num-bigint = "0.4"
 num-traits = "0.2"
 serde_json = "1"
 
+[build-dependencies]
+# Builds tevador's RandomX v1.2.1 (vendor/RandomX-1.2.1, BSD-3-Clause) without cmake.
+cc = "1"
+
 [profile.release]
 opt-level = 3
